@@ -8,9 +8,9 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from llama_index.core import VectorStoreIndex
-from llama_index.core.embeddings import MockEmbedding
-from llama_index.core.schema import QueryBundle, TextNode
+from llama_index.core.indices.query.embedding_utils import (
+    get_top_k_embeddings,
+)
 
 from quantmind.library._types import SemanticQuery
 
@@ -139,10 +139,18 @@ class _LlamaIndexRetriever:
                 "Corrupt index data: stored targets have inconsistent "
                 "embedding dimensions"
             )
+        # Decode and validate every stored vector once, before any metadata
+        # filter can hide a corrupt record. ``rank`` reuses these lists
+        # instead of decoding per search. The retriever is rebuilt whenever
+        # the store changes, so the decoded values never outlive their rows.
+        vectors: dict[tuple[bytes, int], list[float]] = {}
         for record in records:
-            _decode_stored_vector(
-                record.embedding, record.dimension, record.target_id
-            )
+            key = (record.embedding, record.dimension)
+            if key not in vectors:
+                vectors[key] = _decode_stored_vector(
+                    record.embedding, record.dimension, record.target_id
+                )
+        self._vectors = vectors
         self._records = tuple(records)
 
     def filter(self, query: SemanticQuery) -> tuple[_IndexRecord, ...]:
@@ -201,14 +209,34 @@ class _LlamaIndexRetriever:
             selected.append(record)
         return tuple(selected)
 
-    @staticmethod
+    def _vector(self, record: _IndexRecord) -> list[float]:
+        key = (record.embedding, record.dimension)
+        vector = self._vectors.get(key)
+        if vector is None:
+            vector = _decode_stored_vector(
+                record.embedding, record.dimension, record.target_id
+            )
+            self._vectors[key] = vector
+        return vector
+
     def rank(
+        self,
         records: tuple[_IndexRecord, ...],
         query_vector: Sequence[float],
         *,
         top_k: int,
     ) -> list[_RankedRecord]:
-        """Rank filtered records through a private LlamaIndex vector index."""
+        """Rank filtered records with LlamaIndex's default top-k scoring.
+
+        This calls the same function the default ``VectorStoreIndex``
+        retriever ends in (``SimpleVectorStore.query`` ->
+        ``get_top_k_embeddings``) with the same candidate order, vectors as
+        Python float lists, and ``similarity_top_k``, so ids and scores match
+        that path exactly without rebuilding an index for every search.
+        ``VectorStoreIndex`` drops nodes whose text is empty before it builds
+        the index, so records with empty ``matched_text`` are left out of the
+        ranking here as well; ``similarity_top_k`` still uses the full count.
+        """
         if not records:
             return []
         dimension = records[0].dimension
@@ -217,32 +245,26 @@ class _LlamaIndexRetriever:
                 "Embedding dimension mismatch: query vector has "
                 f"{len(query_vector)} dimensions but the index has {dimension}"
             )
-        nodes = [
-            TextNode(
-                id_=record.target_id,
-                text=record.matched_text,
-                embedding=_decode_stored_vector(
-                    record.embedding, record.dimension, record.target_id
-                ),
-            )
-            for record in records
-        ]
-        index = VectorStoreIndex(
-            nodes=nodes,
-            embed_model=MockEmbedding(embed_dim=dimension),
-        )
-        retriever = index.as_retriever(
-            similarity_top_k=min(top_k, len(records))
-        )
         by_target = {record.target_id: record for record in records}
+        if len(by_target) != len(records):
+            raise RuntimeError(
+                "Corrupt index data: duplicate search targets in one ranking"
+            )
+        searchable = [record for record in records if record.matched_text != ""]
+        if not searchable:
+            return []
+        scores, target_ids = get_top_k_embeddings(
+            list(query_vector),
+            [self._vector(record) for record in searchable],
+            similarity_top_k=min(top_k, len(records)),
+            embedding_ids=[record.target_id for record in searchable],
+        )
         ranked = [
             _RankedRecord(
-                record=by_target[result.node_id],
-                score=float(result.score or 0.0),
+                record=by_target[target_id],
+                score=float(score or 0.0),
             )
-            for result in retriever.retrieve(
-                QueryBundle(query_str="", embedding=list(query_vector))
-            )
+            for score, target_id in zip(scores, target_ids, strict=True)
         ]
         return sorted(
             ranked,

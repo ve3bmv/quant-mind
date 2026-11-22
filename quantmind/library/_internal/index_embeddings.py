@@ -50,6 +50,16 @@ class _OpenAIEmbeddingProvider:
             kwargs["dimensions"] = dimensions
         response = await client.embeddings.create(**kwargs)
         ordered = sorted(response.data, key=lambda item: item.index)
+        # Each input position must come back exactly once. A duplicated,
+        # missing, or out-of-range index would pair a vector with the wrong
+        # text while still passing the count and shape checks downstream.
+        if [item.index for item in ordered] != list(
+            range(len(kwargs["input"]))
+        ):
+            raise ValueError(
+                "Embedding provider returned an unexpected number or shape "
+                "of vectors: response indexes do not match the inputs"
+            )
         return [item.embedding for item in ordered]
 
     async def close(self) -> None:
